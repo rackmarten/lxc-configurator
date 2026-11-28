@@ -61,6 +61,7 @@ See [CLI](#cli) for every command.
 | `kopia-client` | Install and register a Kopia backup client |
 | `kvm` | Pass `/dev/kvm` through for hardware-accelerated nested virtualization |
 | `locale` | Configure locale and timezone |
+| `poweroff-key` | Authorize an SSH key that can only power the guest off (`POWEROFF_SSH_KEY`) |
 | `scaffold` | Create the project scaffold and optionally initialize Git |
 | `secrets-guard` | Scan the project for secrets and extend `.gitignore`/`.claude/settings.json` |
 | `shell` | Configure the shell environment |
@@ -673,6 +674,25 @@ done
 ```
 
 Running containers keep the image they already have; only new pulls go through the mirror. Docker falls back to the upstream registry when the mirror is unreachable.
+
+## Poweroff key
+
+The `poweroff-key` module authorizes a dedicated SSH key for `USER_NAME` (or `--user`) that can do exactly one thing: power the guest off cleanly. It is meant for an emergency shutdown run from a machine that should not hold a key with a shell on every guest (a router, say). Set `POWEROFF_SSH_KEY` in `.env` to that key's public half, one line (or pass `--key <line>`). The module never sees the private key.
+
+```bash
+./configurator.sh module poweroff-key 250
+```
+
+It installs:
+
+1. `/usr/local/sbin/lifeboat-poweroff` (root, 0755): logs the request (`journalctl -t lifeboat-poweroff`), prints `lifeboat-poweroff: powering off <hostname>` and runs `systemctl --no-block poweroff`, so the SSH session ends with exit 0 before sshd stops.
+2. `/etc/sudoers.d/zz-lifeboat-poweroff` (root, 0440): the user may run that helper, with no arguments, as root without a password. Nothing else. It is checked with `visudo` before it is moved into place. sudo reads that directory in lexical order and the last matching rule wins, hence the name: a drop-in read after it that gives the user `ALL` with a password would ask for one again. `sudo` is installed if missing.
+3. One line in the user's `authorized_keys`, every other line kept:
+   `restrict,command="sudo -n /usr/local/sbin/lifeboat-poweroff" <key>`. `restrict` turns off port, agent and X11 forwarding and the pty, and the forced command ignores whatever command the client asks for.
+
+Re-running it changes nothing on an up-to-date guest. If `authorized_keys` already lists the same key some other way (without the restriction, or with other options), the module fails and leaves the file alone: use a dedicated key. The `user` module rewrites `authorized_keys` from `SSH_PUBLIC_KEY`, which drops this line, so run `poweroff-key` again after `user`.
+
+Any login with this key powers the guest off. Never use it for health checks or anything else.
 
 ## Incinerator
 

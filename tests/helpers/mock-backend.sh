@@ -43,6 +43,9 @@ guest_exec() {
     test)
       if [[ "${2:-}" == "-e" ]]; then
         [[ "${3:-}" == "/app" || ( -n "${MOCK_SSH_KEY_FILE}" && "${3:-}" == "${MOCK_SSH_KEY_FILE}" ) ]]
+      elif [[ "${2:-}" == "-L" ]]; then
+        # MOCK_SYMLINK names the one guest path that is a symlink.
+        [[ -n "${MOCK_SYMLINK:-}" && "${3:-}" == "${MOCK_SYMLINK}" ]]
       else
         return 1
       fi

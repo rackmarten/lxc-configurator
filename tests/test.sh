@@ -98,7 +98,7 @@ validate_generated_fixture() {
 assert_success "generated script validates" validate_generated_fixture
 rm -rf "${generated_fixture_dir}"
 
-expected_modules=$'alloy\nbase\ndocker\ndocker-mirror\nincinerator\nkopia-client\nkvm\nlocale\nscaffold\nsecrets-guard\nshell\nssh\ntailscale\ntun\nunattended-upgrades\nuser\nwork-dir'
+expected_modules=$'alloy\nbase\ndocker\ndocker-mirror\nincinerator\nkopia-client\nkvm\nlocale\npoweroff-key\nscaffold\nsecrets-guard\nshell\nssh\ntailscale\ntun\nunattended-upgrades\nuser\nwork-dir'
 assert_equal "module discovery is sorted by name" "${expected_modules}" "$(list_modules)"
 module_metadata_output="$(list_module_metadata)"
 assert_contains "module metadata includes user description" "${module_metadata_output}" "$(printf '%-22s %s' user 'Configure the primary user, groups, shell, SSH key and Git identity')"
@@ -109,6 +109,7 @@ assert_success "all modules have valid metadata" validate_module alloy
 assert_success "all modules have valid metadata" validate_module base
 assert_success "all modules have valid metadata" validate_module docker
 assert_success "all modules have valid metadata" validate_module locale
+assert_success "all modules have valid metadata" validate_module poweroff-key
 assert_success "all modules have valid metadata" validate_module scaffold
 assert_success "all modules have valid metadata" validate_module secrets-guard
 assert_success "all modules have valid metadata" validate_module shell
@@ -548,6 +549,77 @@ if command -v jq >/dev/null 2>&1; then
 else
   printf '[SKIP] docker-mirror daemon.json merge tests (jq not installed on this machine)\n' >&2
 fi
+
+# poweroff-key: key validation, the authorized_keys merge (never touching
+# another line, never widening an existing one) and a module run through the
+# mock guest filesystem.
+# shellcheck source=modules/security/poweroff-key.sh disable=SC1091
+source "${ROOT_DIR}/modules/security/poweroff-key.sh"
+poweroff_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPowerOffTestKey0000000000000000000000000 poweroff@router"
+poweroff_line="restrict,command=\"sudo -n /usr/local/sbin/lifeboat-poweroff\" ${poweroff_key}"
+assert_success "poweroff-key accepts an ed25519 public key" _poweroff_key_validate "${poweroff_key}"
+assert_success "poweroff-key accepts a key without a comment" _poweroff_key_validate "ssh-ed25519 AAAAC3Nza+/=="
+assert_failure "poweroff-key rejects a key with options" _poweroff_key_validate "restrict ${poweroff_key}"
+assert_failure "poweroff-key rejects two lines" _poweroff_key_validate "${poweroff_key}"$'\n'"${poweroff_key}"
+assert_failure "poweroff-key rejects a private key" _poweroff_key_validate "-----BEGIN OPENSSH PRIVATE KEY-----"
+assert_equal "poweroff-key appends the restricted line and keeps the others" \
+  $'ssh-ed25519 AAAAoperator op@desk\n'"${poweroff_line}" "$(_poweroff_key_merge $'ssh-ed25519 AAAAoperator op@desk\n' "${poweroff_key}")"
+assert_equal "poweroff-key writes the line into an empty file" "${poweroff_line}" "$(_poweroff_key_merge "" "${poweroff_key}")"
+poweroff_merge_rc() { local rc=0; _poweroff_key_merge "$1" "${poweroff_key}" >/dev/null || rc=$?; printf '%s' "${rc}"; }
+assert_equal "poweroff-key leaves an already-present line alone" "1" "$(poweroff_merge_rc $'ssh-ed25519 AAAAoperator op@desk\n'"${poweroff_line}")"
+assert_equal "poweroff-key ignores a changed comment" "1" "$(poweroff_merge_rc "${poweroff_line% *} renamed@router")"
+assert_equal "poweroff-key refuses a key authorized without the restriction" "3" "$(poweroff_merge_rc "${poweroff_key}")"
+assert_equal "poweroff-key refuses a key authorized with other options" "3" \
+  "$(poweroff_merge_rc "from=\"10.0.0.1\" ${poweroff_key}")"
+assert_contains "poweroff-key sudoers allows only the helper without arguments" \
+  "$(_poweroff_key_sudoers_content marek)" 'marek ALL=(root) NOPASSWD: /usr/local/sbin/lifeboat-poweroff ""'
+
+guest_command_exists() { return 0; }
+poweroff_auth="${MOCK_GUEST_FS}/home/marek/.ssh/authorized_keys"
+mkdir -p "${poweroff_auth%/*}"
+printf 'ssh-ed25519 AAAAoperator op@desk\n' > "${poweroff_auth}"
+DRY_RUN=false
+: > "${MOCK_OPERATIONS_FILE}"
+USER_NAME=marek POWEROFF_SSH_KEY="${poweroff_key}" configure_poweroff_key 250 >/dev/null
+assert_equal "poweroff-key module adds its line to authorized_keys" \
+  $'ssh-ed25519 AAAAoperator op@desk\n'"${poweroff_line}" "$(cat "${poweroff_auth}")"
+assert_contains "poweroff-key module installs the helper" "$(cat "${MOCK_GUEST_FS}${POWEROFF_KEY_HELPER}.new")" "systemctl --no-block poweroff"
+assert_contains "poweroff-key module checks the sudoers file with visudo before installing it" \
+  "$(mock_operations)" "visudo -c -q -f ${POWEROFF_KEY_SUDOERS}.new"
+assert_contains "poweroff-key module moves the checked sudoers file into place" \
+  "$(mock_operations)" "mv -f -- ${POWEROFF_KEY_SUDOERS}.new ${POWEROFF_KEY_SUDOERS}"
+# The mock's mv does nothing; put the files where a real one would.
+cp "${MOCK_GUEST_FS}${POWEROFF_KEY_HELPER}.new" "${MOCK_GUEST_FS}${POWEROFF_KEY_HELPER}"
+cp "${MOCK_GUEST_FS}${POWEROFF_KEY_SUDOERS}.new" "${MOCK_GUEST_FS}${POWEROFF_KEY_SUDOERS}"
+: > "${MOCK_OPERATIONS_FILE}"
+poweroff_rerun="$(USER_NAME=marek POWEROFF_SSH_KEY="${poweroff_key}" configure_poweroff_key 250)"
+assert_contains "poweroff-key re-run reports the key already present" "${poweroff_rerun}" "already has the restricted poweroff key"
+# shellcheck disable=SC2016  # Literal guest_file_write command line, not an expansion.
+assert_success "poweroff-key re-run rewrites nothing" _string_lacks "$(mock_operations)" 'cat > "$1"'
+printf 'ssh-ed25519 AAAAoperator op@desk\n%s\n' "${poweroff_key}" > "${poweroff_auth}"
+poweroff_unrestricted() { USER_NAME=marek POWEROFF_SSH_KEY="${poweroff_key}" configure_poweroff_key 250; }
+assert_failure "poweroff-key module fails on an unrestricted copy of the key" poweroff_unrestricted
+assert_equal "poweroff-key module leaves that authorized_keys unchanged" \
+  $'ssh-ed25519 AAAAoperator op@desk\n'"${poweroff_key}" "$(cat "${poweroff_auth}")"
+printf 'ssh-ed25519 AAAAoperator op@desk\n' > "${poweroff_auth}"
+poweroff_symlink() { MOCK_SYMLINK=/home/marek/.ssh/authorized_keys USER_NAME=marek POWEROFF_SSH_KEY="${poweroff_key}" configure_poweroff_key 250; }
+assert_failure "poweroff-key module refuses a symlinked authorized_keys" poweroff_symlink
+assert_equal "poweroff-key module leaves a symlinked authorized_keys alone" \
+  "ssh-ed25519 AAAAoperator op@desk" "$(cat "${poweroff_auth}")"
+poweroff_no_key() { USER_NAME=marek POWEROFF_SSH_KEY="" configure_poweroff_key 250; }
+assert_failure "poweroff-key module needs POWEROFF_SSH_KEY" poweroff_no_key
+DRY_RUN=true
+: > "${MOCK_OPERATIONS_FILE}"
+poweroff_dry_run="$(USER_NAME=marek configure_poweroff_key 250 --key "${poweroff_key}")"
+assert_contains "poweroff-key dry run prints the authorized_keys line" "${poweroff_dry_run}" "${poweroff_line}"
+# shellcheck disable=SC2016  # Literal guest_file_write command line, not an expansion.
+assert_success "poweroff-key dry run writes nothing" _string_lacks "$(mock_operations)" 'cat > "$1"'
+unset DRY_RUN
+unset -f guest_command_exists
+# shellcheck source=../lib/guest.sh disable=SC1091
+source "${ROOT_DIR}/lib/guest.sh"
+# shellcheck source=helpers/mock-backend.sh disable=SC1091
+source "${TEST_DIR}/helpers/mock-backend.sh"
 
 # kopia-client: the client password must never reach an argv, the
 # dry-run log or the module's output, and kopia's own error text must be shown.
