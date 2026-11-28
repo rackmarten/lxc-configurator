@@ -40,6 +40,9 @@ exec systemctl --no-block poweroff'
 # in authorized_keys.
 _poweroff_key_validate() {
     local key="${1:-}"
+    # [ -~] is a byte range only in the C locale; under a UTF-8 locale it
+    # follows collation order and no longer matches plain letters.
+    local LC_ALL=C
     local pattern='^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,3}( [ -~]*)?$'
 
     [[ "${key}" =~ ${pattern} ]]
